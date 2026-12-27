@@ -73,7 +73,7 @@ class VersionTests(unittest.TestCase):
     def test_version_is_bumped(self):
         import sweep
 
-        self.assertEqual(sweep.VERSION, "1.0.1")
+        self.assertEqual(sweep.VERSION, "1.0.2")
 
 
 if __name__ == "__main__":
