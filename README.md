@@ -33,6 +33,34 @@ OLD DOWNLOADS (2 items, 6.2 MB)
 Each file shows up once, under the most specific heading that fits. A duplicate
 that is also a big file is listed as a duplicate.
 
+## How a scan runs
+
+sweep walks your folders once, keeps the file list in memory, and answers the
+biggest-files, duplicate and old-download questions from that one list. The
+counter on screen names the step it is on, and it only goes up:
+
+```
+  reading folders: 360000 files, 42s
+  360412 files indexed in 48s
+  checking duplicates: 360412 files, 48s
+  1204 groups share a size, 0 cloud or network files left alone
+  looking at downloads: 360412 files, 61s
+```
+
+Two things used to make the window look frozen:
+
+- **`AppData` is skipped.** It holds most of the file count on a Windows
+  machine and almost nothing you would clean by hand. The caches inside it
+  (Temp, pip, npm, the browsers) are measured separately and still listed.
+  Pass `--include-appdata` to walk it anyway.
+- **The duplicate check has a cap.** Comparing duplicates means reading
+  files, and on a full disk that takes minutes. It stops after 60 seconds and
+  the report says so in a `Note:` line. `--dup-timeout 0` removes the cap.
+
+Files that sit in OneDrive but are not downloaded, and files on a network
+share, are counted by size but never opened for comparison: reading them
+would pull them down or hang on the share.
+
 ## Safety
 
 - **Nothing moves until you say so.** sweep prints the list, asks for item
@@ -93,6 +121,8 @@ shows how far along it is.
 | `--old-days N` | Age for the old downloads list. Default 90 |
 | `--old-min-size SIZE` | Smallest old download listed. Default `5MB` |
 | `--cache-min-size SIZE` | Smallest cache folder listed. Default `50MB` |
+| `--include-appdata` | Also walk `AppData`. It holds most of the file count and is skipped by default |
+| `--dup-timeout N` | Seconds spent comparing duplicates. Default 60, `0` for no limit |
 | `--no-large`, `--no-duplicates`, `--no-old`, `--no-cache` | Leave a section out |
 | `--json PATH` | Save the list to a JSON file |
 | `--report PATH` | Work from a list saved earlier |
@@ -152,6 +182,7 @@ so they run on any system.
 | A page with Python text and Arabic text | Python is not installed. Install 3.8 or newer, then run `sweep.bat` again. |
 | `sweep.py is missing next to sweep.bat` | The two files got separated. Keep them in the same folder. |
 | The window flashes and closes | Run `sweep.bat` from a terminal so the message stays on screen. |
+| The counter sits on one number | Read the step name next to it. `reading folders` means it is still walking; `reading whole files` means it is comparing duplicates, which stops on its own after `--dup-timeout` seconds. |
 
 ## Licence
 

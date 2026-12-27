@@ -21,7 +21,7 @@ import sys
 import time
 from dataclasses import dataclass, asdict
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 
 KB = 1024
 MB = 1024 * KB
@@ -47,6 +47,29 @@ CATEGORY_TITLES = {
 CATEGORY_PRIORITY = {CAT_LARGE: 0, CAT_OLD: 1, CAT_DUP: 2, CAT_CACHE: 3}
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+# files whose bytes live in the cloud (OneDrive and friends)
+CLOUD_ATTRS = 0x400000 | 0x1000 | 0x40000
+
+# folders that hold mostly other apps' files; AppData is measured as a cache
+DEFAULT_SKIP_NAMES = {
+    "appdata",
+    "node_modules",
+    ".git",
+    ".hg",
+    ".svn",
+    "venv",
+    ".venv",
+    "__pycache__",
+    ".cache",
+    "site-packages",
+    "$recycle.bin",
+    "system volume information",
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+}
 
 
 class SweepError(Exception):
@@ -203,12 +226,76 @@ def protection_reason(path, protected=None, personal=None, allow_personal=False)
 # ------------------------------------------------------------------ scan
 
 
-def _walk_files(root, skip=(), progress=None):
+def _is_cloud_placeholder(st):
+    """True for OneDrive and other files whose bytes are not on this disk."""
+    attrs = getattr(st, "st_file_attributes", 0) or 0
+    return bool(attrs & CLOUD_ATTRS)
+
+
+class Progress:
+    """One counter for the whole scan, so the number never jumps back to zero."""
+
+    def __init__(self, stream=None, every=0.4, width=92):
+        self.stream = stream if stream is not None else sys.stderr
+        self.every = every
+        self.width = width
+        self.started = time.time()
+        self.count = 0
+        self.phase = "starting"
+        self.last = 0.0
+        self.shown = False
+
+    def _tty(self):
+        try:
+            return bool(self.stream.isatty())
+        except (AttributeError, ValueError):
+            return False
+
+    def start(self, phase):
+        self.phase = phase
+        self.write(force=True)
+
+    def __call__(self, step=1, note=""):
+        self.count += step
+        self.write(note=note)
+
+    def write(self, force=False, note=""):
+        if not self._tty():
+            return
+        now = time.time()
+        if not force and now - self.last < self.every:
+            return
+        self.last = now
+        line = "  %s: %d files, %ds" % (self.phase, self.count, int(now - self.started))
+        if note:
+            line += "  " + note
+        self.stream.write("\r" + line[: self.width].ljust(self.width))
+        self.stream.flush()
+        self.shown = True
+
+    def line(self, text):
+        """A milestone that stays in the scrollback."""
+        if not self._tty():
+            return
+        self.stream.write("\r" + " " * self.width + "\r" + text + "\n")
+        self.stream.flush()
+        self.shown = False
+
+    def clear(self):
+        if self.shown and self._tty():
+            self.stream.write("\r" + " " * self.width + "\r")
+            self.stream.flush()
+        self.shown = False
+
+
+def _walk_files(root, skip=(), progress=None, skip_names=None):
     skip = [s for s in skip if s]
-    count = 0
+    names = DEFAULT_SKIP_NAMES if skip_names is None else skip_names
     for dirpath, dirnames, filenames in os.walk(root, onerror=lambda err: None, followlinks=False):
         keep = []
         for name in dirnames:
+            if name.lower() in names:
+                continue
             full = os.path.join(dirpath, name)
             if any(path_under(full, s) for s in skip):
                 continue
@@ -225,20 +312,28 @@ def _walk_files(root, skip=(), progress=None):
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
-            count += 1
-            if progress and count % 5000 == 0:
-                progress(count)
+            if progress:
+                progress(1, dirpath)
             yield full, st
 
 
-def find_large_files(roots, min_size, top, skip=(), progress=None):
-    found = []
+def index_files(roots, skip=(), progress=None, skip_names=None):
+    """Walk the roots once and remember path, size, date and attributes."""
+    files = []
     for root in roots:
-        for path, st in _walk_files(root, skip, progress):
-            if st.st_size >= min_size:
-                found.append(
-                    Item(path=path, size=st.st_size, category=CAT_LARGE, modified=st.st_mtime)
-                )
+        for path, st in _walk_files(root, skip, progress, skip_names):
+            files.append((path, st.st_size, st.st_mtime, getattr(st, "st_file_attributes", 0) or 0))
+    return files
+
+
+def find_large_files(roots, min_size, top, skip=(), progress=None, index=None):
+    if index is None:
+        index = index_files(roots, skip, progress)
+    found = [
+        Item(path=path, size=size, category=CAT_LARGE, modified=modified)
+        for path, size, modified, _attrs in index
+        if size >= min_size
+    ]
     found.sort(key=lambda item: item.size, reverse=True)
     return found[:top]
 
@@ -258,50 +353,100 @@ def _hash_file(path, limit=None):
     return digest.hexdigest()
 
 
-def find_duplicates(roots, min_size, skip=(), max_items=200, progress=None):
-    by_size = {}
-    for root in roots:
-        for path, st in _walk_files(root, skip, progress):
-            if st.st_size >= min_size:
-                by_size.setdefault(st.st_size, []).append((path, st))
+def find_duplicates(roots, min_size, skip=(), max_items=200, progress=None,
+                    index=None, budget_seconds=60.0, budget_bytes=3 * GB, stats=None):
+    if index is None:
+        index = index_files(roots, skip, progress)
+    if stats is None:
+        stats = {}
 
-    copies = []
-    for size, entries in by_size.items():
-        if len(entries) < 2:
+    by_size = {}
+    skipped = 0
+    for path, size, modified, attrs in index:
+        if size < min_size:
             continue
-        # cheap pass on the first bytes, then a full hash only for groups
-        # that still look identical
+        if attrs & CLOUD_ATTRS or path.startswith("\\\\"):
+            # the bytes are not on this disk: reading them pulls them down
+            # or blocks on a network share
+            skipped += 1
+            continue
+        by_size.setdefault(size, []).append((path, size, modified))
+
+    groups = [entries for entries in by_size.values() if len(entries) > 1]
+    groups.sort(key=lambda entries: entries[0][1], reverse=True)
+
+    if progress:
+        progress.line("  %d groups share a size, %d cloud or network files left alone"
+                      % (len(groups), skipped))
+
+    started = time.time()
+    read = 0
+    stopped = False
+    copies = []
+
+    def over_budget():
+        if budget_seconds and time.time() - started > budget_seconds:
+            return True
+        return bool(budget_bytes and read > budget_bytes)
+
+    for entries in groups:
+        if over_budget():
+            stopped = True
+            break
         heads = {}
-        for path, st in entries:
+        for path, size, modified in entries:
+            if progress:
+                progress(1, "reading file heads")
             try:
-                heads.setdefault(_hash_file(path, HEAD_BYTES), []).append((path, st))
+                digest = _hash_file(path, HEAD_BYTES)
             except OSError:
                 continue
+            heads.setdefault(digest, []).append((path, size, modified))
+            read += min(size, HEAD_BYTES)
         for group in heads.values():
             if len(group) < 2:
                 continue
             full = {}
-            for path, st in group:
+            for path, size, modified in group:
+                if over_budget():
+                    stopped = True
+                    break
+                if progress:
+                    progress(1, "reading whole files")
                 try:
-                    full.setdefault(_hash_file(path), []).append((path, st))
+                    digest = _hash_file(path)
                 except OSError:
                     continue
+                full.setdefault(digest, []).append((path, size, modified))
+                read += size
             for same in full.values():
                 if len(same) < 2:
                     continue
-                same.sort(key=lambda entry: (entry[1].st_mtime, entry[0]))
+                same.sort(key=lambda entry: (entry[2], entry[0]))
                 original = same[0][0]
-                for path, st in same[1:]:
+                for path, size, modified in same[1:]:
                     copies.append(
                         Item(
                             path=path,
                             size=size,
                             category=CAT_DUP,
                             note="same as " + original,
-                            modified=st.st_mtime,
+                            modified=modified,
                         )
                     )
+        if stopped:
+            break
+
     copies.sort(key=lambda item: item.size, reverse=True)
+    stats.update({
+        "groups": len(groups),
+        "read": read,
+        "stopped": stopped,
+        "skipped": skipped,
+    })
+    if stopped and progress:
+        progress.line("  stopped comparing after %ds and %s read; --dup-timeout 0 runs it all"
+                      % (int(time.time() - started), human_size(read)))
     return copies[:max_items]
 
 
@@ -326,24 +471,39 @@ def downloads_roots(roots):
     return found
 
 
-def find_old_downloads(roots, days, min_size, now=None, skip=(), progress=None):
+def find_old_downloads(roots, days, min_size, now=None, skip=(), progress=None, index=None):
     now = time.time() if now is None else now
     cutoff = now - days * 86400
+    if index is None:
+        index = index_files(roots, skip, progress)
+        entries = [(path, size, modified) for path, size, modified, _attrs in index]
+    else:
+        prefixes = [os.path.normcase(os.path.abspath(root)).rstrip(os.sep) + os.sep for root in roots]
+
+        def inside(path):
+            key = os.path.normcase(os.path.abspath(path))
+            return any(key.startswith(prefix) for prefix in prefixes)
+
+        entries = [
+            (path, size, modified)
+            for path, size, modified, _attrs in index
+            if inside(path)
+        ]
+
     found = []
-    for root in roots:
-        for path, st in _walk_files(root, skip, progress):
-            if st.st_size < min_size or st.st_mtime > cutoff:
-                continue
-            age = int((now - st.st_mtime) // 86400)
-            found.append(
-                Item(
-                    path=path,
-                    size=st.st_size,
-                    category=CAT_OLD,
-                    note="%d days old" % age,
-                    modified=st.st_mtime,
-                )
+    for path, size, modified in entries:
+        if size < min_size or modified > cutoff:
+            continue
+        age = int((now - modified) // 86400)
+        found.append(
+            Item(
+                path=path,
+                size=size,
+                category=CAT_OLD,
+                note="%d days old" % age,
+                modified=modified,
             )
+        )
     found.sort(key=lambda item: item.size, reverse=True)
     return found
 
@@ -444,29 +604,66 @@ def number_items(items):
     return ordered
 
 
-def scan(roots, options, progress=None):
+def scan(roots, options, progress=None, notes=None):
     protected = default_protected_roots()
     caches = cache_roots()
     file_skip = protected + caches
+    include_appdata = bool(getattr(options, "include_appdata", False))
+    skip_names = set() if include_appdata else DEFAULT_SKIP_NAMES
+
+    if progress:
+        progress.start("reading folders")
+    index = index_files(roots, file_skip, progress, skip_names)
+    if progress:
+        progress.line("  %d files indexed in %ds"
+                      % (len(index), int(time.time() - progress.started)))
 
     items = []
+    stats = {}
+    timeout = getattr(options, "dup_timeout", 60.0)
     if not options.no_large:
-        items += find_large_files(roots, options.min_size, options.top, skip=file_skip,
-                                  progress=progress)
+        items += find_large_files(roots, options.min_size, options.top, index=index)
+
     if not options.no_duplicates:
-        items += find_duplicates(roots, options.dup_min_size, skip=file_skip, progress=progress)
-    if not options.no_old:
-        items += find_old_downloads(
-            downloads_roots(roots), options.old_days, options.old_min_size,
-            skip=file_skip, progress=progress
+        if progress:
+            progress.start("checking duplicates")
+        items += find_duplicates(
+            roots,
+            options.dup_min_size,
+            progress=progress,
+            index=index,
+            budget_seconds=timeout,
+            budget_bytes=0 if not timeout else 3 * GB,
+            stats=stats,
         )
+
+    if not options.no_old:
+        if progress:
+            progress.start("looking at downloads")
+        items += find_old_downloads(
+            downloads_roots(roots), options.old_days, options.old_min_size, index=index
+        )
+
     if not options.no_cache:
+        if progress:
+            progress.start("measuring caches")
         items += find_cache_items(options.cache_min_size, skip=protected)
 
+    if notes is not None:
+        if stats.get("stopped"):
+            notes.append(
+                "Duplicate check stopped after %ds to keep the scan short. "
+                "Run with --dup-timeout 0 to compare every file." % int(timeout)
+            )
+        if stats.get("skipped"):
+            notes.append(
+                "%d files live in the cloud or on a network share and were not compared."
+                % stats["skipped"]
+            )
+
+    if progress:
+        progress.clear()
     return number_items(dedupe_items(items))
-
-
-# ---------------------------------------------------------------- report
 
 
 def disk_usage_line(root):
@@ -477,7 +674,7 @@ def disk_usage_line(root):
     return "%.1f GB free of %.1f GB" % (usage.free / float(GB), usage.total / float(GB))
 
 
-def print_report(items, roots, elapsed):
+def print_report(items, roots, elapsed, notes=None):
     print("sweep %s - disk space report" % VERSION)
     for root in roots:
         line = disk_usage_line(root)
@@ -485,6 +682,9 @@ def print_report(items, roots, elapsed):
     if elapsed:
         print("  scanned in %.1f s" % elapsed)
     print()
+
+    for note in notes or ():
+        print("Note: %s" % note)
 
     if not items:
         print("Nothing worth cleaning turned up. Your disk is fine.")
@@ -774,15 +974,8 @@ def do_clean(items, roots, options):
 
 
 def progress_printer():
-    """A quiet counter on stderr so a long scan does not look stuck."""
-    if not sys.stderr.isatty():
-        return None
-
-    def show(count):
-        sys.stderr.write("\r  scanned %d files..." % count)
-        sys.stderr.flush()
-
-    return show
+    """A counter on stderr that keeps moving, so a long scan does not look stuck."""
+    return Progress()
 
 
 def build_parser():
@@ -804,6 +997,10 @@ def build_parser():
                         help="smallest old download to list (default 5MB)")
     parser.add_argument("--cache-min-size", default="50MB",
                         help="smallest cache folder to list (default 50MB)")
+    parser.add_argument("--include-appdata", action="store_true",
+                        help="also walk AppData, where most of the file count lives")
+    parser.add_argument("--dup-timeout", type=float, default=60.0,
+                        help="seconds spent comparing duplicates, 0 for no limit")
     parser.add_argument("--no-large", action="store_true", help="skip the biggest files list")
     parser.add_argument("--no-duplicates", action="store_true", help="skip the duplicate scan")
     parser.add_argument("--no-old", action="store_true", help="skip the old downloads list")
@@ -851,11 +1048,13 @@ def main(argv=None):
                 print("sweep: no such folder: %s" % root, file=sys.stderr)
                 return 2
         started = time.time()
-        items = scan(roots, options, progress=progress_printer())
-        if sys.stderr.isatty():
-            sys.stderr.write("\r" + " " * 40 + "\r")
-            sys.stderr.flush()
-        print_report(items, roots, time.time() - started)
+        notes = []
+        try:
+            items = scan(roots, options, progress=progress_printer(), notes=notes)
+        except KeyboardInterrupt:
+            print("\nStopped. Nothing was touched.")
+            return 130
+        print_report(items, roots, time.time() - started, notes=notes)
 
     if options.json:
         try:
