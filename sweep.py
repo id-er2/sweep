@@ -21,7 +21,7 @@ import sys
 import time
 from dataclasses import dataclass, asdict
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 KB = 1024
 MB = 1024 * KB

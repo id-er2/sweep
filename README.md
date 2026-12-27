@@ -52,7 +52,8 @@ that is also a big file is listed as a duplicate.
 
 ## Requirements
 
-Python 3.8 or newer on Windows. Nothing else, no `pip install`.
+Python 3.8 or newer on Windows. `sweep.bat` uses the `py` launcher when it
+exists and falls back to `python` on PATH. Nothing else, no `pip install`.
 
 ## Quick start
 
@@ -66,6 +67,17 @@ From a terminal it is the same thing:
 ```
 python sweep.py
 ```
+
+### Folders with a non-English name
+
+Unzipping into `D:\أدوات\sweep` or any other folder with Arabic, Chinese or
+Cyrillic letters is fine. `sweep.bat` starts Python by the script's full path
+instead of changing directory first, because cmd cannot always enter a folder
+whose name falls outside the current code page. It also switches the console to
+UTF-8 before anything else.
+
+Arguments still pass through, so `sweep.bat --roots D:\` works the same as
+`sweep.py --roots D:\`.
 
 Scanning a whole drive takes a few minutes the first time. A counter on stderr
 shows how far along it is.
@@ -131,6 +143,15 @@ The tests build a throwaway folder tree, then check the scan, the duplicate
 matching, the protected-path rules, the number parser, the report, and the
 cleaning guards. The Recycle Bin call itself is replaced by a stub in the tests,
 so they run on any system.
+
+## If it will not start
+
+| What you see | What it means |
+| --- | --- |
+| `The system cannot execute the specified program.` | The `python` on PATH is the Microsoft Store placeholder, not a real Python. `sweep.bat` now tries `py -3` first. If it still happens, install Python from python.org with **Add python.exe to PATH** ticked. |
+| A page with Python text and Arabic text | Python is not installed. Install 3.8 or newer, then run `sweep.bat` again. |
+| `sweep.py is missing next to sweep.bat` | The two files got separated. Keep them in the same folder. |
+| The window flashes and closes | Run `sweep.bat` from a terminal so the message stays on screen. |
 
 ## Licence
 

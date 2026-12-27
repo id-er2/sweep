@@ -1,0 +1,13 @@
+Python was not found on this computer, or the python command is broken.
+
+Install Python 3.8 or newer from https://www.python.org/downloads/
+During setup, tick "Add python.exe to PATH". Then close this window and
+open sweep.bat again.
+
+------------------------------------------------------------
+
+بايثون غير مثبت على الجهاز، أو أمر python معطّل.
+
+نزّل بايثون 3.8 أو أحدث من https://www.python.org/downloads/
+وأثناء التثبيت فعّل خيار "Add python.exe to PATH"،
+بعدها سكّر هذي النافذة وافتح sweep.bat من جديد.
